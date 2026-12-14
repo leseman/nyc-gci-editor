@@ -6,7 +6,7 @@ A small Rust/eframe desktop tool for viewing and editing GTA2 car physics files 
 
 - **Step 1:** open and view `.gci` car physics records. ✅
 - **Step 2 (current):** edit values and save safely with an automatic backup of the original file. ✅
-- **Step 3:** link car model IDs to GTA2 `.sty` vehicle sprites/models for better UX.
+- **Step 3:** link car model IDs to GTA2 `.sty` vehicle sprites — car image shown per selection.
 
 ## Format
 
@@ -25,6 +25,14 @@ cargo run --release
 # or open a file directly
 cargo run --release -- /path/to/nyc.gci
 ```
+
+## Car images (STY)
+
+When a `nyc.gci` file is loaded, the editor automatically loads `bil.sty`, `wil.sty`
+and `ste.sty` from the same folder (all three are used, so every car model is covered).
+The selected car's sprite is shown next to its details, matched via the car model id
+(`CARI` entry -> car sprite in the `SPRB` car category). The STY parser is the same
+self-contained parser used by the `STY viewer` project.
 
 ## Save / backup behavior
 

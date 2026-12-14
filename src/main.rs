@@ -1,12 +1,17 @@
 mod gci;
 #[cfg(target_os = "macos")]
 mod native_menu;
+mod sty;
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{
+    self, load::SizedTexture, Color32, ColorImage, RichText, TextureHandle, TextureOptions, Vec2,
+};
 use gci::{CarPhysics, GciFile, FLOAT_FIELDS};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+use sty::{PaletteData, SpritePalette, StyFile};
 
 fn main() -> eframe::Result {
     let initial_path = std::env::args_os().nth(1).map(PathBuf::from);
@@ -51,8 +56,19 @@ struct App {
     pending_undo: Option<GciFile>,
     /// Show confirmation dialog for restoring backup.
     confirm_restore: bool,
+    /// Loaded STY style files (bil/wil/ste.sty) used for car sprite images.
+    stys: Vec<LoadedSty>,
+    /// Cached car sprite textures by car model id.
+    car_textures: HashMap<u8, Option<TextureHandle>>,
     #[cfg(target_os = "macos")]
     native_menu: Option<crate::native_menu::NativeMenu>,
+}
+
+/// One parsed STY file with its palette data.
+struct LoadedSty {
+    path: PathBuf,
+    sty: StyFile,
+    palettes: PaletteData,
 }
 
 impl App {
@@ -74,6 +90,8 @@ impl App {
             redo_stack: Vec::new(),
             pending_undo: None,
             confirm_restore: false,
+            stys: Vec::new(),
+            car_textures: HashMap::new(),
             #[cfg(target_os = "macos")]
             native_menu: None,
         };
@@ -103,7 +121,7 @@ impl App {
                     self.original = Some(gci.clone());
                     self.gci = Some(gci);
                     self.loaded_original_bytes = Some(bytes);
-                    self.loaded_from = Some(path);
+                    self.loaded_from = Some(path.clone());
                     self.original_backup_path = None;
                     self.selected = 0;
                     self.error = None;
@@ -112,6 +130,12 @@ impl App {
                     self.redo_stack.clear();
                     self.pending_undo = None;
                     self.confirm_restore = false;
+                    self.car_textures.clear();
+                    let sty_notes = self.load_sty_files(path.parent());
+                    if !sty_notes.is_empty() {
+                        self.status
+                            .push_str(&format!(" | {}", sty_notes.join(", ")));
+                    }
                 }
                 Err(e) => {
                     self.error = Some(format!("Failed to parse {}: {e}", path.display()));
@@ -134,6 +158,90 @@ impl App {
         {
             self.load_path(path);
         }
+    }
+
+    /// Auto-load the city STY files (bil.sty, wil.sty, ste.sty) found next to
+    /// the loaded .gci file, so car sprites can be shown for each model.
+    fn load_sty_files(&mut self, dir: Option<&Path>) -> Vec<String> {
+        self.stys.clear();
+        let mut notes = Vec::new();
+        let Some(dir) = dir else { return notes };
+        let Ok(entries) = fs::read_dir(dir) else {
+            return notes;
+        };
+        let entries: Vec<_> = entries.filter_map(|e| e.ok()).collect();
+        let wanted = ["bil.sty", "wil.sty", "ste.sty"];
+        for want in wanted {
+            let Some(entry) = entries.iter().find(|e| {
+                e.file_name()
+                    .to_str()
+                    .map(|n| n.to_lowercase() == want)
+                    .unwrap_or(false)
+            }) else {
+                continue;
+            };
+            let path = entry.path();
+            match fs::read(&path)
+                .ok()
+                .and_then(|bytes| StyFile::parse(&bytes).ok())
+            {
+                Some(sty) => match sty.extract_palette_data() {
+                    Some(palettes) => {
+                        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                            notes.push(format!("STY {name}"));
+                        }
+                        self.stys.push(LoadedSty {
+                            path: path.clone(),
+                            sty,
+                            palettes,
+                        });
+                    }
+                    None => notes.push(format!("{want}: no palette data, skipped")),
+                },
+                None => notes.push(format!("{want}: failed to parse, skipped")),
+            }
+        }
+        notes
+    }
+
+    /// The global sprite index of a car model in the first loaded STY that has it.
+    fn car_sprite_for_model(&self, model: u8) -> Option<(usize, usize)> {
+        // (index into self.stys, global sprite index)
+        for (i, loaded) in self.stys.iter().enumerate() {
+            if let Some(sprite) = loaded.sty.car_sprite_index(model) {
+                return Some((i, sprite));
+            }
+        }
+        None
+    }
+
+    /// Texture for the selected car's sprite, cached per model id.
+    fn ensure_car_texture(&mut self, ctx: &egui::Context, model: u8) -> Option<TextureHandle> {
+        if let Some(cached) = self.car_textures.get(&model) {
+            return cached.clone();
+        }
+        let texture = self.build_car_texture(ctx, model);
+        self.car_textures.insert(model, texture.clone());
+        texture
+    }
+
+    fn build_car_texture(&self, ctx: &egui::Context, model: u8) -> Option<TextureHandle> {
+        let (sty_index, sprite_index) = self.car_sprite_for_model(model)?;
+        let loaded = self.stys.get(sty_index)?;
+        let sprite = loaded.sty.parse_sprite_with_palette(
+            &loaded.palettes,
+            sprite_index,
+            SpritePalette::Own,
+        )?;
+        if !sprite.has_visible_pixels() {
+            return None;
+        }
+        let image = ColorImage::from_rgba_unmultiplied(
+            [sprite.width as usize, sprite.height as usize],
+            &sprite.pixels,
+        );
+        let name = format!("car-{model}-{}", loaded.path.file_name()?.to_str()?);
+        Some(ctx.load_texture(name, image, TextureOptions::NEAREST))
     }
 
     fn selected_car(&self) -> Option<&CarPhysics> {
@@ -806,9 +914,33 @@ impl App {
                     RichText::new(format!("model {}", model_id))
                         .color(Color32::GRAY),
                 );
+                if let Some(codename) = sty::car_model_name(model_id) {
+                    ui.label(RichText::new(codename).small().color(Color32::GRAY));
+                }
                 if modified {
                     ui.label(RichText::new("modified").color(Color32::from_rgb(255, 200, 100)));
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.stys.is_empty() {
+                        ui.label(
+                            RichText::new("no STY files loaded (bil/wil/ste.sty next to nyc.gci)")
+                                .small()
+                                .color(Color32::GRAY),
+                        );
+                    } else if let Some(tex) = self.ensure_car_texture(ui.ctx(), model_id) {
+                        let size = tex.size_vec2();
+                        ui.add(
+                            egui::Image::new(SizedTexture::new(tex.id(), size))
+                                .max_size(Vec2::new(200.0, 110.0)),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(format!("no car sprite for model {model_id}"))
+                                .small()
+                                .color(Color32::GRAY),
+                        );
+                    }
+                });
                 let can_undo = !self.undo_stack.is_empty() || self.pending_undo.is_some();
                 let can_redo = !self.redo_stack.is_empty();
                 if ui.add_enabled(can_undo, egui::Button::new("Undo")).clicked() {
@@ -1118,4 +1250,10 @@ impl eframe::App for App {
             }
         }
     }
+}
+
+/// Test helper used by `sty.rs` unit tests (mirrors the STY viewer crate).
+#[cfg(test)]
+pub(crate) fn env_var(new_name: &str, old_name: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(new_name).or_else(|| std::env::var_os(old_name))
 }
