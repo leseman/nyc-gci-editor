@@ -1,4 +1,6 @@
 mod gci;
+#[cfg(target_os = "macos")]
+mod native_menu;
 
 use eframe::egui::{self, Color32, RichText};
 use gci::{CarPhysics, GciFile, FLOAT_FIELDS};
@@ -49,6 +51,8 @@ struct App {
     pending_undo: Option<GciFile>,
     /// Show confirmation dialog for restoring backup.
     confirm_restore: bool,
+    #[cfg(target_os = "macos")]
+    native_menu: Option<crate::native_menu::NativeMenu>,
 }
 
 impl App {
@@ -70,7 +74,20 @@ impl App {
             redo_stack: Vec::new(),
             pending_undo: None,
             confirm_restore: false,
+            #[cfg(target_os = "macos")]
+            native_menu: None,
         };
+
+        #[cfg(target_os = "macos")]
+        {
+            match crate::native_menu::NativeMenu::install() {
+                Ok(menu) => app.native_menu = Some(menu),
+                Err(e) => {
+                    app.error = Some(format!("Could not install macOS menu: {e}"));
+                }
+            }
+        }
+
         if let Some(path) = initial_path {
             app.load_path(path);
         }
@@ -245,10 +262,6 @@ impl App {
             .clone()
             .or_else(|| self.loaded_from.as_ref().map(|p| Self::backup_path_for(p)));
         p.filter(|p| p.exists())
-    }
-
-    fn has_backup(&self) -> bool {
-        self.backup_path().is_some()
     }
 
     fn restore_backup(&mut self) {
@@ -581,67 +594,24 @@ impl App {
 
     fn ui_top_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("top").show(ui, |ui| {
-            egui::MenuBar::new().ui(ui, |ui| {
-                ui.menu_button("File", |ui| {
-                    if ui.button("Open nyc.gci...").clicked() {
-                        self.open_dialog();
-                        ui.close();
-                    }
-                    if ui.button("Reload from disk").clicked() {
-                        if let Some(p) = self.file_path.clone() {
-                            self.load_path(p);
-                        }
-                        ui.close();
-                    }
-                    ui.separator();
-                    let save_enabled = self.gci.is_some();
-                    if ui
-                        .add_enabled(save_enabled, egui::Button::new("Save"))
-                        .clicked()
-                    {
-                        self.save();
-                        ui.close();
-                    }
-                    if ui
-                        .add_enabled(save_enabled, egui::Button::new("Save As..."))
-                        .clicked()
-                    {
-                        self.save_as();
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("Quit").clicked() {
-                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                });
+            ui.horizontal(|ui| {
+                ui.heading("NYC GCI Editor");
+                ui.separator();
 
-                ui.menu_button("Edit", |ui| {
-                    let can_undo = !self.undo_stack.is_empty();
-                    let can_redo = !self.redo_stack.is_empty();
-                    let can_restore = self.has_backup();
-                    if ui
-                        .add_enabled(can_undo, egui::Button::new("Undo"))
-                        .clicked()
-                    {
-                        self.undo();
-                        ui.close();
-                    }
-                    if ui
-                        .add_enabled(can_redo, egui::Button::new("Redo"))
-                        .clicked()
-                    {
-                        self.redo();
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui
-                        .add_enabled(can_restore, egui::Button::new("Restore backup..."))
-                        .clicked()
-                    {
-                        self.confirm_restore = true;
-                        ui.close();
-                    }
-                });
+                let can_undo = !self.undo_stack.is_empty() || self.pending_undo.is_some();
+                let can_redo = !self.redo_stack.is_empty();
+                if ui
+                    .add_enabled(can_undo, egui::Button::new("Undo"))
+                    .clicked()
+                {
+                    self.undo();
+                }
+                if ui
+                    .add_enabled(can_redo, egui::Button::new("Redo"))
+                    .clicked()
+                {
+                    self.redo();
+                }
 
                 ui.separator();
                 if let Some(path) = &self.file_path {
@@ -778,20 +748,11 @@ impl App {
                 }
                 let can_undo = !self.undo_stack.is_empty() || self.pending_undo.is_some();
                 let can_redo = !self.redo_stack.is_empty();
-                let can_restore = self.has_backup();
                 if ui.add_enabled(can_undo, egui::Button::new("Undo")).clicked() {
                     self.undo();
                 }
                 if ui.add_enabled(can_redo, egui::Button::new("Redo")).clicked() {
                     self.redo();
-                }
-                if ui.add_enabled(can_restore, egui::Button::new("Restore backup")).clicked() {
-                    self.confirm_restore = true;
-                }
-                ui.separator();
-                if ui.button("Save").clicked() {
-                    self.commit_pending_if_any();
-                    self.save();
                 }
             });
             ui.separator();
@@ -991,28 +952,6 @@ impl App {
     fn ui_bottom(&mut self, ui: &mut egui::Ui) {
         egui::Panel::bottom("bottom").show(ui, |ui| {
             ui.horizontal(|ui| {
-                let can_undo = !self.undo_stack.is_empty();
-                let can_redo = !self.redo_stack.is_empty();
-                let can_restore = self.has_backup();
-                if ui
-                    .add_enabled(can_undo, egui::Button::new("Undo"))
-                    .clicked()
-                {
-                    self.undo();
-                }
-                if ui
-                    .add_enabled(can_redo, egui::Button::new("Redo"))
-                    .clicked()
-                {
-                    self.redo();
-                }
-                if ui
-                    .add_enabled(can_restore, egui::Button::new("Restore backup"))
-                    .clicked()
-                {
-                    self.confirm_restore = true;
-                }
-                ui.separator();
                 if let Some(err) = &self.error {
                     ui.label(RichText::new(err).color(Color32::from_rgb(255, 120, 120)));
                 } else {
@@ -1020,7 +959,7 @@ impl App {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
-                        RichText::new("Step 2: edits save with automatic original backup (.bak).")
+                        RichText::new("Edits clamp to valid ranges; save creates .bak backup.")
                             .small()
                             .color(Color32::GRAY),
                     );
@@ -1036,8 +975,47 @@ fn tmp_path_for(dest: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+#[cfg(target_os = "macos")]
+impl App {
+    fn handle_native_menu(&mut self, ctx: &egui::Context) {
+        let Some(menu) = &self.native_menu else {
+            return;
+        };
+        let actions = menu.poll();
+        for action in actions {
+            match action {
+                crate::native_menu::NativeMenuAction::Open => self.open_dialog(),
+                crate::native_menu::NativeMenuAction::Reload => {
+                    if let Some(p) = self.file_path.clone() {
+                        self.load_path(p);
+                    }
+                }
+                crate::native_menu::NativeMenuAction::Save => {
+                    self.commit_pending_if_any();
+                    self.save();
+                }
+                crate::native_menu::NativeMenuAction::SaveAs => {
+                    self.commit_pending_if_any();
+                    self.save_as();
+                }
+                crate::native_menu::NativeMenuAction::Undo => self.undo(),
+                crate::native_menu::NativeMenuAction::Redo => self.redo(),
+                crate::native_menu::NativeMenuAction::RestoreBackup => {
+                    self.confirm_restore = true;
+                }
+                crate::native_menu::NativeMenuAction::Quit => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        #[cfg(target_os = "macos")]
+        self.handle_native_menu(ui.ctx());
+
         self.ui_top_bar(ui);
         self.ui_left_panel(ui);
         self.ui_bottom(ui);
