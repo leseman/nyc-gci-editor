@@ -42,6 +42,13 @@ struct App {
     edit_bufs: Vec<String>,
     /// Track which car the buffers belong to.
     edit_bufs_for: Option<usize>,
+    /// Undo/redo stacks (whole-file snapshots).
+    undo_stack: Vec<GciFile>,
+    redo_stack: Vec<GciFile>,
+    /// Snapshot taken before the current edit interaction; committed on focus loss.
+    pending_undo: Option<GciFile>,
+    /// Show confirmation dialog for restoring backup.
+    confirm_restore: bool,
 }
 
 impl App {
@@ -59,6 +66,10 @@ impl App {
             error: None,
             edit_bufs: Vec::new(),
             edit_bufs_for: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            pending_undo: None,
+            confirm_restore: false,
         };
         if let Some(path) = initial_path {
             app.load_path(path);
@@ -80,6 +91,10 @@ impl App {
                     self.selected = 0;
                     self.error = None;
                     self.edit_bufs_for = None;
+                    self.undo_stack.clear();
+                    self.redo_stack.clear();
+                    self.pending_undo = None;
+                    self.confirm_restore = false;
                 }
                 Err(e) => {
                     self.error = Some(format!("Failed to parse {}: {e}", path.display()));
@@ -131,6 +146,10 @@ impl App {
         if self.edit_bufs_for == Some(self.selected) {
             return;
         }
+        self.refresh_edit_bufs();
+    }
+
+    fn refresh_edit_bufs(&mut self) {
         let mut bufs: Vec<String> = Vec::new();
         if let Some(car) = self.selected_car() {
             // 0: name, 1: model, 2: turbo, 3: value, 4: pad, then floats
@@ -148,6 +167,130 @@ impl App {
         self.edit_bufs_for = Some(self.selected);
     }
 
+    fn begin_edit_transaction(&mut self) {
+        if self.pending_undo.is_none() {
+            self.pending_undo = self.gci.clone();
+        }
+    }
+
+    fn commit_edit_transaction(&mut self) {
+        let Some(before) = self.pending_undo.take() else {
+            return;
+        };
+        let Some(after) = &self.gci else {
+            return;
+        };
+        if &before != after {
+            self.undo_stack.push(before);
+            if self.undo_stack.len() > 200 {
+                let drop_n = self.undo_stack.len() - 200;
+                self.undo_stack.drain(0..drop_n);
+            }
+            self.redo_stack.clear();
+        }
+    }
+
+    fn commit_pending_if_any(&mut self) {
+        if self.pending_undo.is_some() {
+            // If focus was lost without going through commit path, compare and commit.
+            let before = self.pending_undo.take();
+            if let (Some(before), Some(after)) = (before, &self.gci) {
+                if &before != after {
+                    self.undo_stack.push(before);
+                    if self.undo_stack.len() > 200 {
+                        let drop_n = self.undo_stack.len() - 200;
+                        self.undo_stack.drain(0..drop_n);
+                    }
+                    self.redo_stack.clear();
+                }
+            }
+        }
+    }
+
+    fn undo(&mut self) {
+        self.commit_pending_if_any();
+        let Some(prev) = self.undo_stack.pop() else {
+            self.status = "Nothing to undo.".to_string();
+            return;
+        };
+        if let Some(cur) = self.gci.clone() {
+            self.redo_stack.push(cur);
+        }
+        self.gci = Some(prev);
+        self.pending_undo = None;
+        self.edit_bufs_for = None;
+        self.error = None;
+        self.status = "Undid last change.".to_string();
+    }
+
+    fn redo(&mut self) {
+        self.commit_pending_if_any();
+        let Some(next) = self.redo_stack.pop() else {
+            self.status = "Nothing to redo.".to_string();
+            return;
+        };
+        if let Some(cur) = self.gci.clone() {
+            self.undo_stack.push(cur);
+        }
+        self.gci = Some(next);
+        self.pending_undo = None;
+        self.edit_bufs_for = None;
+        self.error = None;
+        self.status = "Redid last change.".to_string();
+    }
+
+    fn backup_path(&self) -> Option<PathBuf> {
+        let p = self
+            .original_backup_path
+            .clone()
+            .or_else(|| self.loaded_from.as_ref().map(|p| Self::backup_path_for(p)));
+        p.filter(|p| p.exists())
+    }
+
+    fn has_backup(&self) -> bool {
+        self.backup_path().is_some()
+    }
+
+    fn restore_backup(&mut self) {
+        self.commit_pending_if_any();
+        let Some(backup_path) = self.backup_path() else {
+            self.error = Some("No backup file found for this file.".to_string());
+            return;
+        };
+        match fs::read(&backup_path) {
+            Ok(bytes) => match GciFile::parse(&bytes) {
+                Ok(gci) => {
+                    if let Some(cur) = &self.gci {
+                        if cur != &gci {
+                            self.undo_stack.push(cur.clone());
+                            self.redo_stack.clear();
+                        }
+                    }
+                    self.status = format!("Restored backup from {}", backup_path.display());
+                    self.original_backup_path = Some(backup_path.clone());
+                    self.gci = Some(gci.clone());
+                    self.original = Some(gci);
+                    self.pending_undo = None;
+                    self.edit_bufs_for = None;
+                    self.error = None;
+                    // Keep loaded_original_bytes/loaded_from as the original source identity.
+                }
+                Err(e) => {
+                    self.error = Some(format!(
+                        "Failed to parse backup {}: {e}",
+                        backup_path.display()
+                    ));
+                }
+            },
+            Err(e) => {
+                self.error = Some(format!(
+                    "Failed to read backup {}: {e}",
+                    backup_path.display()
+                ));
+            }
+        }
+    }
+
     fn sync_buf_to_car(&mut self, field_index: usize, commit: bool) {
         // field_index maps to edit_bufs index.
         if self.edit_bufs_for != Some(self.selected) {
@@ -156,6 +299,9 @@ impl App {
         let Some(buf) = self.edit_bufs.get(field_index).cloned() else {
             return;
         };
+
+        // Capture pre-edit state once per interaction; commit on focus loss.
+        self.begin_edit_transaction();
 
         // For name (free text) just apply directly.
         if field_index == 0 {
@@ -441,7 +587,7 @@ impl App {
                         self.open_dialog();
                         ui.close();
                     }
-                    if ui.button("Reload").clicked() {
+                    if ui.button("Reload from disk").clicked() {
                         if let Some(p) = self.file_path.clone() {
                             self.load_path(p);
                         }
@@ -466,6 +612,34 @@ impl App {
                     ui.separator();
                     if ui.button("Quit").clicked() {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+
+                ui.menu_button("Edit", |ui| {
+                    let can_undo = !self.undo_stack.is_empty();
+                    let can_redo = !self.redo_stack.is_empty();
+                    let can_restore = self.has_backup();
+                    if ui
+                        .add_enabled(can_undo, egui::Button::new("Undo"))
+                        .clicked()
+                    {
+                        self.undo();
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(can_redo, egui::Button::new("Redo"))
+                        .clicked()
+                    {
+                        self.redo();
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(can_restore, egui::Button::new("Restore backup..."))
+                        .clicked()
+                    {
+                        self.confirm_restore = true;
+                        ui.close();
                     }
                 });
 
@@ -527,10 +701,10 @@ impl App {
                 );
                 ui.add_space(4.0);
 
+                let mut new_selected: Option<usize> = None;
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let mut new_selected: Option<usize> = None;
                         for (idx, car) in gci.cars.iter().enumerate() {
                             let hay = format!("{} {} {}", car.name, car.model, idx).to_lowercase();
                             if !filter.is_empty() && !hay.contains(&filter) {
@@ -553,10 +727,12 @@ impl App {
                                 new_selected = Some(idx);
                             }
                         }
-                        if let Some(ns) = new_selected {
-                            self.selected = ns;
-                        }
                     });
+                if let Some(ns) = new_selected {
+                    self.commit_pending_if_any();
+                    self.selected = ns;
+                    self.edit_bufs_for = None;
+                }
             });
     }
 
@@ -600,7 +776,21 @@ impl App {
                 if modified {
                     ui.label(RichText::new("modified").color(Color32::from_rgb(255, 200, 100)));
                 }
+                let can_undo = !self.undo_stack.is_empty() || self.pending_undo.is_some();
+                let can_redo = !self.redo_stack.is_empty();
+                let can_restore = self.has_backup();
+                if ui.add_enabled(can_undo, egui::Button::new("Undo")).clicked() {
+                    self.undo();
+                }
+                if ui.add_enabled(can_redo, egui::Button::new("Redo")).clicked() {
+                    self.redo();
+                }
+                if ui.add_enabled(can_restore, egui::Button::new("Restore backup")).clicked() {
+                    self.confirm_restore = true;
+                }
+                ui.separator();
                 if ui.button("Save").clicked() {
+                    self.commit_pending_if_any();
                     self.save();
                 }
             });
@@ -657,6 +847,9 @@ impl App {
                                     let (changed, commit) = self.field_editor(ui, buf_index);
                                     if changed || commit {
                                         self.sync_buf_to_car(buf_index, commit);
+                                        if commit {
+                                            self.commit_edit_transaction();
+                                        }
                                     }
                                     let out_of_range = self
                                         .edit_bufs
@@ -689,6 +882,9 @@ impl App {
             let (changed, commit) = self.field_editor(ui, buf_index);
             if changed || commit {
                 self.sync_buf_to_car(buf_index, commit);
+                if commit {
+                    self.commit_edit_transaction();
+                }
             }
             ui.label(RichText::new(desc).small().color(Color32::GRAY));
         });
@@ -734,12 +930,32 @@ impl App {
                         .color(Color32::from_rgb(255, 210, 120)),
                 );
                 if ui.small_button("Revert this car").clicked() {
-                    if let Some(g) = self.gci.as_mut() {
-                        if let Some(slot) = g.cars.get_mut(sel) {
-                            *slot = orig.clone();
+                    self.commit_pending_if_any();
+                    let changed = self
+                        .gci
+                        .as_ref()
+                        .and_then(|g| g.cars.get(sel))
+                        .map(|c| c != &orig)
+                        .unwrap_or(false);
+                    if changed {
+                        if let Some(gci) = &self.gci {
+                            self.undo_stack.push(gci.clone());
+                            if self.undo_stack.len() > 200 {
+                                let drop_n = self.undo_stack.len() - 200;
+                                self.undo_stack.drain(0..drop_n);
+                            }
+                            self.redo_stack.clear();
                         }
+                        if let Some(g) = self.gci.as_mut() {
+                            if let Some(slot) = g.cars.get_mut(sel) {
+                                *slot = orig.clone();
+                            }
+                        }
+                        self.edit_bufs_for = None;
+                        self.status = "Reverted selected car (undo available).".to_string();
+                    } else {
+                        self.edit_bufs_for = None;
                     }
-                    self.edit_bufs_for = None;
                 }
             });
             egui::Grid::new("diffs")
@@ -775,6 +991,28 @@ impl App {
     fn ui_bottom(&mut self, ui: &mut egui::Ui) {
         egui::Panel::bottom("bottom").show(ui, |ui| {
             ui.horizontal(|ui| {
+                let can_undo = !self.undo_stack.is_empty();
+                let can_redo = !self.redo_stack.is_empty();
+                let can_restore = self.has_backup();
+                if ui
+                    .add_enabled(can_undo, egui::Button::new("Undo"))
+                    .clicked()
+                {
+                    self.undo();
+                }
+                if ui
+                    .add_enabled(can_redo, egui::Button::new("Redo"))
+                    .clicked()
+                {
+                    self.redo();
+                }
+                if ui
+                    .add_enabled(can_restore, egui::Button::new("Restore backup"))
+                    .clicked()
+                {
+                    self.confirm_restore = true;
+                }
+                ui.separator();
                 if let Some(err) = &self.error {
                     ui.label(RichText::new(err).color(Color32::from_rgb(255, 120, 120)));
                 } else {
@@ -804,5 +1042,39 @@ impl eframe::App for App {
         self.ui_left_panel(ui);
         self.ui_bottom(ui);
         self.ui_central(ui);
+
+        if self.confirm_restore {
+            let mut open = true;
+            let backup = self.backup_path();
+            egui::Window::new("Restore backup?")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .open(&mut open)
+                .show(ui.ctx(), |ui| {
+                    ui.label("This will replace the currently loaded car data with the backup file.");
+                    if let Some(path) = &backup {
+                        ui.label(RichText::new(path.display().to_string()).small().color(Color32::GRAY));
+                    } else {
+                        ui.label(RichText::new("No backup file found.").small().color(Color32::from_rgb(255, 140, 140)));
+                    }
+                    ui.add_space(8.0);
+                    ui.label("Your current in-memory edits will be replaced (you can Undo after restore).");
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        let can_restore = backup.as_ref().map(|p| p.exists()).unwrap_or(false);
+                        if ui.add_enabled(can_restore, egui::Button::new("Restore")).clicked() {
+                            self.restore_backup();
+                            self.confirm_restore = false;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.confirm_restore = false;
+                        }
+                    });
+                });
+            if !open {
+                self.confirm_restore = false;
+            }
+        }
     }
 }

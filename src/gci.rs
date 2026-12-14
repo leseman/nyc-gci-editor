@@ -102,7 +102,7 @@ pub struct FieldMeta {
     pub min: f32,
     pub max: f32,
     /// Whether this is a float field formatted as `fX.XXX`.
-    pub is_float: bool,
+    pub _is_float: bool,
 }
 
 /// Float fields in file order (the 17 `f` values).
@@ -113,7 +113,7 @@ pub const FLOAT_FIELDS: &[FieldMeta] = &[
         description: "Weight (light..heavy)",
         min: 1.0,
         max: 35.824,
-        is_float: true,
+        _is_float: true,
     },
     FieldMeta {
         key: "front_drive_bias",
@@ -121,7 +121,7 @@ pub const FLOAT_FIELDS: &[FieldMeta] = &[
         description: "Steering / drive bias (middle..front)",
         min: 0.0,
         max: 1.0,
-        is_float: true,
+        _is_float: true,
     },
     FieldMeta {
         key: "front_mass_bias",
@@ -129,7 +129,7 @@ pub const FLOAT_FIELDS: &[FieldMeta] = &[
         description: "Front weight (light..heavy)",
         min: 0.0,
         max: 1.0,
-        is_float: true,
+        _is_float: true,
     },
     FieldMeta {
         key: "brake_friction",
@@ -137,7 +137,7 @@ pub const FLOAT_FIELDS: &[FieldMeta] = &[
         description: "Changing forwards/backwards (slow..fast)",
         min: 0.0,
         max: 4.0,
-        is_float: true,
+        _is_float: true,
     },
     FieldMeta {
         key: "turn_in",
@@ -145,7 +145,7 @@ pub const FLOAT_FIELDS: &[FieldMeta] = &[
         description: "Reaction speed (slow..fast)",
         min: 0.0,
         max: 1.0,
-        is_float: true,
+        _is_float: true,
     },
     FieldMeta {
         key: "turn_ratio",
@@ -153,7 +153,7 @@ pub const FLOAT_FIELDS: &[FieldMeta] = &[
         description: "Corners (wide..sharp)",
         min: 0.001,
         max: 1.0,
-        is_float: true,
+        _is_float: true,
     },
     FieldMeta {
         key: "rear_end_stability",
@@ -161,7 +161,7 @@ pub const FLOAT_FIELDS: &[FieldMeta] = &[
         description: "Stability (unstable..stable)",
         min: 0.0,
         max: 4.0,
-        is_float: true,
+        _is_float: true,
     },
     FieldMeta {
         key: "handbrake_slide_value",
@@ -169,7 +169,7 @@ pub const FLOAT_FIELDS: &[FieldMeta] = &[
         description: "Handbrake (weak..powerful)",
         min: 0.0,
         max: 1.0,
-        is_float: true,
+        _is_float: true,
     },
     FieldMeta {
         key: "thrust",
@@ -177,7 +177,7 @@ pub const FLOAT_FIELDS: &[FieldMeta] = &[
         description: "Force (weak..powerful)",
         min: 0.0,
         max: 1.0,
-        is_float: true,
+        _is_float: true,
     },
     FieldMeta {
         key: "max_speed",
@@ -185,7 +185,7 @@ pub const FLOAT_FIELDS: &[FieldMeta] = &[
         description: "Top speed (slow..fast)",
         min: 0.0,
         max: 1.0,
-        is_float: true,
+        _is_float: true,
     },
     FieldMeta {
         key: "anti_strength",
@@ -193,7 +193,7 @@ pub const FLOAT_FIELDS: &[FieldMeta] = &[
         description: "Vulnerability (invulnerable..vulnerable)",
         min: 0.0,
         max: 10.0,
-        is_float: true,
+        _is_float: true,
     },
     FieldMeta {
         key: "skid_threshhold",
@@ -201,7 +201,7 @@ pub const FLOAT_FIELDS: &[FieldMeta] = &[
         description: "Skid marks (often..few)",
         min: 0.0,
         max: 1.0,
-        is_float: true,
+        _is_float: true,
     },
     FieldMeta {
         key: "gear1_multiplier",
@@ -209,7 +209,7 @@ pub const FLOAT_FIELDS: &[FieldMeta] = &[
         description: "Top speed backwards (slow..fast)",
         min: 0.0,
         max: 1.0,
-        is_float: true,
+        _is_float: true,
     },
     FieldMeta {
         key: "gear2_multiplier",
@@ -217,7 +217,7 @@ pub const FLOAT_FIELDS: &[FieldMeta] = &[
         description: "Extra speed 2nd gear (slow..fast)",
         min: 0.0,
         max: 1.0,
-        is_float: true,
+        _is_float: true,
     },
     FieldMeta {
         key: "gear3_multiplier",
@@ -225,7 +225,7 @@ pub const FLOAT_FIELDS: &[FieldMeta] = &[
         description: "Speed 3rd gear (slow..fast)",
         min: 0.0,
         max: 1.0,
-        is_float: true,
+        _is_float: true,
     },
     FieldMeta {
         key: "gear2_speed",
@@ -233,7 +233,7 @@ pub const FLOAT_FIELDS: &[FieldMeta] = &[
         description: "Speed threshold 2nd gear (slow..fast)",
         min: 0.0,
         max: 0.6,
-        is_float: true,
+        _is_float: true,
     },
     FieldMeta {
         key: "gear3_speed",
@@ -241,7 +241,7 @@ pub const FLOAT_FIELDS: &[FieldMeta] = &[
         description: "Speed threshold 3rd gear (slow..fast)",
         min: 0.0,
         max: 0.6,
-        is_float: true,
+        _is_float: true,
     },
 ];
 
