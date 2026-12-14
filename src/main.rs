@@ -594,6 +594,69 @@ impl App {
 
     fn ui_top_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("top").show(ui, |ui| {
+            #[cfg(not(target_os = "macos"))]
+            {
+                egui::MenuBar::new().ui(ui, |ui| {
+                    ui.menu_button("File", |ui| {
+                        if ui.button("Open nyc.gci...").clicked() {
+                            self.open_dialog();
+                            ui.close();
+                        }
+                        if ui.button("Reload from disk").clicked() {
+                            if let Some(p) = self.file_path.clone() {
+                                self.load_path(p);
+                            }
+                            ui.close();
+                        }
+                        ui.separator();
+                        let save_enabled = self.gci.is_some();
+                        if ui
+                            .add_enabled(save_enabled, egui::Button::new("Save"))
+                            .clicked()
+                        {
+                            self.commit_pending_if_any();
+                            self.save();
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(save_enabled, egui::Button::new("Save As..."))
+                            .clicked()
+                        {
+                            self.commit_pending_if_any();
+                            self.save_as();
+                            ui.close();
+                        }
+                    });
+                    ui.menu_button("Edit", |ui| {
+                        let can_undo = !self.undo_stack.is_empty() || self.pending_undo.is_some();
+                        let can_redo = !self.redo_stack.is_empty();
+                        let can_restore = self.backup_path().is_some();
+                        if ui
+                            .add_enabled(can_undo, egui::Button::new("Undo"))
+                            .clicked()
+                        {
+                            self.undo();
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(can_redo, egui::Button::new("Redo"))
+                            .clicked()
+                        {
+                            self.redo();
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui
+                            .add_enabled(can_restore, egui::Button::new("Restore backup..."))
+                            .clicked()
+                        {
+                            self.confirm_restore = true;
+                            ui.close();
+                        }
+                    });
+                });
+            }
+
             ui.horizontal(|ui| {
                 ui.heading("NYC GCI Editor");
                 ui.separator();
