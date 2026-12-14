@@ -1,0 +1,17 @@
+[package]
+name = "nyc-gci-editor"
+version = "0.1.0"
+edition = "2021"
+description = "A viewer/editor for GTA2 nyc.gci car physics files"
+license = "MIT"
+publish = false
+
+[dependencies]
+eframe = { version = "0.37", default-features = false, features = [
+    "default_fonts",
+    "glow",
+] }
+rfd = "0.18"
+
+[profile.release]
+opt-level = 2
