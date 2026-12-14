@@ -920,27 +920,6 @@ impl App {
                 if modified {
                     ui.label(RichText::new("modified").color(Color32::from_rgb(255, 200, 100)));
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.stys.is_empty() {
-                        ui.label(
-                            RichText::new("no STY files loaded (bil/wil/ste.sty next to nyc.gci)")
-                                .small()
-                                .color(Color32::GRAY),
-                        );
-                    } else if let Some(tex) = self.ensure_car_texture(ui.ctx(), model_id) {
-                        let size = tex.size_vec2();
-                        ui.add(
-                            egui::Image::new(SizedTexture::new(tex.id(), size))
-                                .max_size(Vec2::new(200.0, 110.0)),
-                        );
-                    } else {
-                        ui.label(
-                            RichText::new(format!("no car sprite for model {model_id}"))
-                                .small()
-                                .color(Color32::GRAY),
-                        );
-                    }
-                });
                 let can_undo = !self.undo_stack.is_empty() || self.pending_undo.is_some();
                 let can_redo = !self.redo_stack.is_empty();
                 if ui.add_enabled(can_undo, egui::Button::new("Undo")).clicked() {
@@ -955,24 +934,28 @@ impl App {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.group(|ui| {
-                        ui.label(RichText::new("Identity / basic").strong());
-                        egui::Grid::new("basic_fields")
-                            .num_columns(2)
-                            .spacing([20.0, 6.0])
-                            .striped(true)
-                            .show(ui, |ui| {
-                                self.field_row_text(ui, "Name", "Car name (comment in file)", 0);
-                                self.field_row_text(ui, "Model (ID)", "Car model id (0-255)", 1);
-                                self.field_row_text(
-                                    ui,
-                                    "Turbo",
-                                    "Extra thrust: 0 = no, 1 = turbo",
-                                    2,
-                                );
-                                self.field_row_text(ui, "Value", "Scoring/value (0-999999)", 3);
-                                self.field_row_text(ui, "Pad", "Unknown, usually 0", 4);
-                            });
+                    ui.horizontal(|ui| {
+                        ui.group(|ui| {
+                            ui.label(RichText::new("Identity / basic").strong());
+                            egui::Grid::new("basic_fields")
+                                .num_columns(2)
+                                .spacing([20.0, 6.0])
+                                .striped(true)
+                                .show(ui, |ui| {
+                                    self.field_row_text(ui, "Name", "Car name (comment in file)", 0);
+                                    self.field_row_text(ui, "Model (ID)", "Car model id (0-255)", 1);
+                                    self.field_row_text(
+                                        ui,
+                                        "Turbo",
+                                        "Extra thrust: 0 = no, 1 = turbo",
+                                        2,
+                                    );
+                                    self.field_row_text(ui, "Value", "Scoring/value (0-999999)", 3);
+                                    self.field_row_text(ui, "Pad", "Unknown, usually 0", 4);
+                                });
+                        });
+                        ui.add_space(12.0);
+                        self.ui_sprite_box(ui, model_id);
                     });
 
                     ui.add_space(8.0);
@@ -1030,6 +1013,37 @@ impl App {
                     self.ui_original_comparison(ui, sel);
                 });
         });
+    }
+
+    /// Framed box with the selected car's sprite, shown next to Identity/basic.
+    fn ui_sprite_box(&mut self, ui: &mut egui::Ui, model_id: u8) {
+        egui::Frame::group(ui.style())
+            .stroke(egui::Stroke::new(1.0, Color32::from_gray(90)))
+            .inner_margin(egui::Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_min_width(230.0);
+                ui.label(RichText::new("Car sprite").strong());
+                ui.add_space(4.0);
+                if self.stys.is_empty() {
+                    ui.label(
+                        RichText::new("No STY files loaded (bil/wil/ste.sty next to nyc.gci).")
+                            .small()
+                            .color(Color32::GRAY),
+                    );
+                } else if let Some(tex) = self.ensure_car_texture(ui.ctx(), model_id) {
+                    let size = tex.size_vec2();
+                    ui.add(
+                        egui::Image::new(SizedTexture::new(tex.id(), size))
+                            .max_size(Vec2::new(210.0, 120.0)),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(format!("No car sprite for model {model_id}."))
+                            .small()
+                            .color(Color32::GRAY),
+                    );
+                }
+            });
     }
 
     fn field_row_text(&mut self, ui: &mut egui::Ui, label: &str, desc: &str, buf_index: usize) {
