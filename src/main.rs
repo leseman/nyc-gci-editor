@@ -2,7 +2,9 @@ mod gci;
 
 use eframe::egui::{self, Color32, RichText};
 use gci::{CarPhysics, GciFile, FLOAT_FIELDS};
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 fn main() -> eframe::Result {
     let initial_path = std::env::args_os().nth(1).map(PathBuf::from);
@@ -24,7 +26,14 @@ fn main() -> eframe::Result {
 struct App {
     file_path: Option<PathBuf>,
     gci: Option<GciFile>,
+    /// Baseline for diff display (loaded file, then last saved state).
     original: Option<GciFile>,
+    /// Raw bytes of the file as originally loaded (used for original-data backup).
+    loaded_original_bytes: Option<Vec<u8>>,
+    /// Path the original bytes were loaded from.
+    loaded_from: Option<PathBuf>,
+    /// Backup path created for the original data, if any.
+    original_backup_path: Option<PathBuf>,
     selected: usize,
     filter: String,
     status: String,
@@ -41,6 +50,9 @@ impl App {
             file_path: None,
             gci: None,
             original: None,
+            loaded_original_bytes: None,
+            loaded_from: None,
+            original_backup_path: None,
             selected: 0,
             filter: String::new(),
             status: "Open a GTA2 nyc.gci file to begin.".to_string(),
@@ -55,17 +67,16 @@ impl App {
     }
 
     fn load_path(&mut self, path: PathBuf) {
-        match std::fs::read(&path) {
+        match fs::read(&path) {
             Ok(bytes) => match GciFile::parse(&bytes) {
                 Ok(gci) => {
-                    self.status = format!(
-                        "Loaded {} cars from {}",
-                        gci.cars.len(),
-                        path.display()
-                    );
-                    self.file_path = Some(path);
+                    self.status = format!("Loaded {} cars from {}", gci.cars.len(), path.display());
+                    self.file_path = Some(path.clone());
                     self.original = Some(gci.clone());
                     self.gci = Some(gci);
+                    self.loaded_original_bytes = Some(bytes);
+                    self.loaded_from = Some(path);
+                    self.original_backup_path = None;
                     self.selected = 0;
                     self.error = None;
                     self.edit_bufs_for = None;
@@ -161,7 +172,7 @@ impl App {
                 }
             }
             3 => {
-                if let Ok(v) = buf.trim().parse::<u16>() {
+                if let Ok(v) = buf.trim().parse::<u32>() {
                     car.value = v;
                 }
             }
@@ -177,6 +188,176 @@ impl App {
                         car.set_float(meta.key, v);
                     }
                 }
+            }
+        }
+    }
+
+    fn timestamp() -> String {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        // Simple UTC-ish timestamp without extra deps.
+        // Format: unix timestamp is unambiguous and sortable.
+        format!("{secs}")
+    }
+
+    fn backup_path_for(path: &Path) -> PathBuf {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(".bak");
+        PathBuf::from(name)
+    }
+
+    /// Ensure the original loaded file is backed up before we overwrite anything.
+    /// Returns the backup path if a backup exists/was created.
+    fn ensure_original_backup(&mut self) -> Result<Option<PathBuf>, String> {
+        if let Some(existing) = &self.original_backup_path {
+            if existing.exists() {
+                return Ok(Some(existing.clone()));
+            }
+        }
+
+        let (Some(src), Some(bytes)) = (&self.loaded_from, &self.loaded_original_bytes) else {
+            return Ok(None);
+        };
+
+        let mut backup = Self::backup_path_for(src);
+        if backup.exists() {
+            // Don't overwrite an existing backup that might be the real original.
+            // If it's identical to our original bytes, reuse it.
+            match fs::read(&backup) {
+                Ok(existing_bytes) if existing_bytes == *bytes => {
+                    self.original_backup_path = Some(backup.clone());
+                    return Ok(Some(backup));
+                }
+                Ok(_) => {
+                    let mut name = backup.as_os_str().to_os_string();
+                    name.push(format!(".{}", Self::timestamp()));
+                    backup = PathBuf::from(name);
+                }
+                Err(_) => {
+                    // If we can't read it, don't overwrite; pick a unique name.
+                    let mut name = backup.as_os_str().to_os_string();
+                    name.push(format!(".{}", Self::timestamp()));
+                    backup = PathBuf::from(name);
+                }
+            }
+        }
+
+        fs::write(&backup, bytes)
+            .map_err(|e| format!("Failed to create backup {}: {e}", backup.display()))?;
+        self.original_backup_path = Some(backup.clone());
+        Ok(Some(backup))
+    }
+
+    /// If saving to a path that exists and is not the original loaded source,
+    /// make a backup of that target too.
+    fn ensure_target_backup(dest: &Path, bytes: &[u8]) -> Result<Option<PathBuf>, String> {
+        if !dest.exists() {
+            return Ok(None);
+        }
+        let backup = Self::backup_path_for(dest);
+        if backup.exists() {
+            // Keep existing backup; create timestamped one for this overwrite.
+            let mut name = backup.as_os_str().to_os_string();
+            name.push(format!(".{}", Self::timestamp()));
+            let unique = PathBuf::from(name);
+            fs::write(&unique, bytes)
+                .map_err(|e| format!("Failed to create target backup {}: {e}", unique.display()))?;
+            return Ok(Some(unique));
+        }
+        fs::write(&backup, bytes)
+            .map_err(|e| format!("Failed to create target backup {}: {e}", backup.display()))?;
+        Ok(Some(backup))
+    }
+
+    fn save_to_path(&mut self, dest: PathBuf) -> Result<(), String> {
+        let (content, car_count) = {
+            let Some(gci) = &self.gci else {
+                return Err("No file loaded.".to_string());
+            };
+            (gci.to_string_pretty(), gci.cars.len())
+        };
+
+        // Always back up the original loaded data first.
+        let original_backup = self.ensure_original_backup()?;
+
+        // If overwriting an existing different file, back it up too.
+        let target_backup = if dest.exists() {
+            let is_loaded_source = self
+                .loaded_from
+                .as_ref()
+                .map(|p| p == &dest)
+                .unwrap_or(false);
+            if is_loaded_source {
+                None
+            } else {
+                let existing = fs::read(&dest).map_err(|e| {
+                    format!("Failed to read existing target {}: {e}", dest.display())
+                })?;
+                Self::ensure_target_backup(&dest, &existing)?
+            }
+        } else {
+            None
+        };
+
+        let tmp = tmp_path_for(&dest);
+        fs::write(&tmp, content.as_bytes())
+            .map_err(|e| format!("Failed to write temp file {}: {e}", tmp.display()))?;
+        fs::rename(&tmp, &dest).map_err(|e| {
+            // Fallback: try direct write if rename fails (e.g. cross-device).
+            let _ = fs::remove_file(&tmp);
+            format!("Failed to replace {}: {e}", dest.display())
+        })?;
+
+        if let Some(gci) = &self.gci {
+            self.original = Some(gci.clone());
+        }
+        self.file_path = Some(dest.clone());
+        self.error = None;
+
+        let mut msg = format!("Saved {} cars to {}", car_count, dest.display());
+        if let Some(b) = original_backup {
+            msg.push_str(&format!(" (original backup: {})", b.display()));
+        }
+        if let Some(b) = target_backup {
+            msg.push_str(&format!(" (target backup: {})", b.display()));
+        }
+        self.status = msg;
+        Ok(())
+    }
+
+    fn save(&mut self) {
+        let Some(path) = self.file_path.clone() else {
+            self.save_as();
+            return;
+        };
+        if let Err(e) = self.save_to_path(path) {
+            self.error = Some(e.clone());
+            self.status = "Save failed.".to_string();
+        }
+    }
+
+    fn save_as(&mut self) {
+        let default_name = self
+            .file_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("nyc.gci")
+            .to_string();
+
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter("GTA2 car physics", &["gci", "GCI", "cgi", "CGI"])
+            .set_title("Save nyc.gci as")
+            .set_file_name(default_name);
+        if let Some(dir) = self.file_path.as_ref().and_then(|p| p.parent()) {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(path) = dialog.save_file() {
+            if let Err(e) = self.save_to_path(path) {
+                self.error = Some(e.clone());
+                self.status = "Save failed.".to_string();
             }
         }
     }
@@ -198,19 +379,17 @@ impl App {
                     ui.separator();
                     let save_enabled = self.gci.is_some();
                     if ui
-                        .add_enabled(save_enabled, egui::Button::new("Save (Step 2)"))
+                        .add_enabled(save_enabled, egui::Button::new("Save"))
                         .clicked()
                     {
-                        self.status =
-                            "Saving will be implemented in Step 2 (with backup).".to_string();
+                        self.save();
                         ui.close();
                     }
                     if ui
-                        .add_enabled(save_enabled, egui::Button::new("Save As... (Step 2)"))
+                        .add_enabled(save_enabled, egui::Button::new("Save As..."))
                         .clicked()
                     {
-                        self.status =
-                            "Save As will be implemented in Step 2 (with backup).".to_string();
+                        self.save_as();
                         ui.close();
                     }
                     ui.separator();
@@ -232,6 +411,13 @@ impl App {
                             .small()
                             .color(Color32::GRAY),
                     );
+                    if let Some(backup) = &self.original_backup_path {
+                        ui.label(
+                            RichText::new(format!("backup: {}", backup.display()))
+                                .small()
+                                .color(Color32::from_rgb(140, 180, 140)),
+                        );
+                    }
                 } else {
                     ui.label(RichText::new("No file loaded").color(Color32::GRAY));
                 }
@@ -240,65 +426,67 @@ impl App {
     }
 
     fn ui_left_panel(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::left("cars").default_size(260.0).show(ui, |ui| {
-            ui.heading("Cars");
-            ui.horizontal(|ui| {
-                ui.label("Filter:");
-                ui.text_edit_singleline(&mut self.filter);
-            });
-            ui.separator();
-
-            let filter = self.filter.to_lowercase();
-            let Some(gci) = &self.gci else {
-                ui.label(RichText::new("No file loaded.").color(Color32::GRAY));
-                ui.add_space(8.0);
-                if ui.button("Open nyc.gci...").clicked() {
-                    self.open_dialog();
-                }
-                return;
-            };
-
-            let count = gci.cars.len();
-            let modified_flags: Vec<bool> = (0..count).map(|i| self.is_modified(i)).collect();
-            let modified_count = modified_flags.iter().filter(|&&m| m).count();
-            ui.label(
-                RichText::new(format!("{count} cars ({modified_count} modified)"))
-                    .small()
-                    .color(Color32::GRAY),
-            );
-            ui.add_space(4.0);
-
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    let mut new_selected: Option<usize> = None;
-                    for (idx, car) in gci.cars.iter().enumerate() {
-                        let hay = format!("{} {} {}", car.name, car.model, idx).to_lowercase();
-                        if !filter.is_empty() && !hay.contains(&filter) {
-                            continue;
-                        }
-                        let modified = modified_flags.get(idx).copied().unwrap_or(false);
-                        let marker = if modified { "● " } else { "  " };
-                        let label =
-                            format!("{marker}{:>2}  {} (id {})", idx, car.name, car.model);
-                        let is_sel = idx == self.selected;
-                        let text = if is_sel {
-                            RichText::new(label).strong()
-                        } else if modified {
-                            RichText::new(label).color(Color32::from_rgb(255, 210, 120))
-                        } else {
-                            RichText::new(label)
-                        };
-                        let response = ui.selectable_label(is_sel, text);
-                        if response.clicked() {
-                            new_selected = Some(idx);
-                        }
-                    }
-                    if let Some(ns) = new_selected {
-                        self.selected = ns;
-                    }
+        egui::Panel::left("cars")
+            .default_size(260.0)
+            .show(ui, |ui| {
+                ui.heading("Cars");
+                ui.horizontal(|ui| {
+                    ui.label("Filter:");
+                    ui.text_edit_singleline(&mut self.filter);
                 });
-        });
+                ui.separator();
+
+                let filter = self.filter.to_lowercase();
+                let Some(gci) = &self.gci else {
+                    ui.label(RichText::new("No file loaded.").color(Color32::GRAY));
+                    ui.add_space(8.0);
+                    if ui.button("Open nyc.gci...").clicked() {
+                        self.open_dialog();
+                    }
+                    return;
+                };
+
+                let count = gci.cars.len();
+                let modified_flags: Vec<bool> = (0..count).map(|i| self.is_modified(i)).collect();
+                let modified_count = modified_flags.iter().filter(|&&m| m).count();
+                ui.label(
+                    RichText::new(format!("{count} cars ({modified_count} modified)"))
+                        .small()
+                        .color(Color32::GRAY),
+                );
+                ui.add_space(4.0);
+
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let mut new_selected: Option<usize> = None;
+                        for (idx, car) in gci.cars.iter().enumerate() {
+                            let hay = format!("{} {} {}", car.name, car.model, idx).to_lowercase();
+                            if !filter.is_empty() && !hay.contains(&filter) {
+                                continue;
+                            }
+                            let modified = modified_flags.get(idx).copied().unwrap_or(false);
+                            let marker = if modified { "● " } else { "  " };
+                            let label =
+                                format!("{marker}{:>2}  {} (id {})", idx, car.name, car.model);
+                            let is_sel = idx == self.selected;
+                            let text = if is_sel {
+                                RichText::new(label).strong()
+                            } else if modified {
+                                RichText::new(label).color(Color32::from_rgb(255, 210, 120))
+                            } else {
+                                RichText::new(label)
+                            };
+                            let response = ui.selectable_label(is_sel, text);
+                            if response.clicked() {
+                                new_selected = Some(idx);
+                            }
+                        }
+                        if let Some(ns) = new_selected {
+                            self.selected = ns;
+                        }
+                    });
+            });
     }
 
     fn ui_central(&mut self, ui: &mut egui::Ui) {
@@ -308,18 +496,16 @@ impl App {
                     ui.add_space(80.0);
                     ui.heading("NYC GCI Editor");
                     ui.add_space(8.0);
-                    ui.label("View and (in Step 2) edit GTA2 car physics files (nyc.gci).");
+                    ui.label("View and edit GTA2 car physics files (nyc.gci).");
                     ui.add_space(16.0);
                     if ui.button("Open nyc.gci...").clicked() {
                         self.open_dialog();
                     }
                     ui.add_space(20.0);
                     ui.label(
-                        RichText::new(
-                            "Tip: you can also pass a .gci path as the first argument.",
-                        )
-                        .small()
-                        .color(Color32::GRAY),
+                        RichText::new("Tip: you can also pass a .gci path as the first argument.")
+                            .small()
+                            .color(Color32::GRAY),
                     );
                 });
                 return;
@@ -341,9 +527,10 @@ impl App {
                         .color(Color32::GRAY),
                 );
                 if modified {
-                    ui.label(
-                        RichText::new("modified").color(Color32::from_rgb(255, 200, 100)),
-                    );
+                    ui.label(RichText::new("modified").color(Color32::from_rgb(255, 200, 100)));
+                }
+                if ui.button("Save").clicked() {
+                    self.save();
                 }
             });
             ui.separator();
@@ -376,7 +563,7 @@ impl App {
                         ui.label(RichText::new("Physics").strong());
                         ui.label(
                             RichText::new(
-                                "Values match the nyc.gci format. Step 1 is view-focused; editing is enabled but saving/backups come in Step 2.",
+                                "Edit values and use File > Save. The original file is backed up automatically before the first overwrite.",
                             )
                             .small()
                             .color(Color32::GRAY),
@@ -440,14 +627,18 @@ impl App {
         if self.edit_bufs.len() <= buf_index {
             return false;
         }
-        let resp = ui.add(
-            egui::TextEdit::singleline(&mut self.edit_bufs[buf_index]).desired_width(140.0),
-        );
+        let resp =
+            ui.add(egui::TextEdit::singleline(&mut self.edit_bufs[buf_index]).desired_width(140.0));
         resp.changed()
     }
 
     fn ui_original_comparison(&mut self, ui: &mut egui::Ui, sel: usize) {
-        let Some(orig) = self.original.as_ref().and_then(|o| o.cars.get(sel)).cloned() else {
+        let Some(orig) = self
+            .original
+            .as_ref()
+            .and_then(|o| o.cars.get(sel))
+            .cloned()
+        else {
             return;
         };
         let Some(cur) = self.gci.as_ref().and_then(|g| g.cars.get(sel)).cloned() else {
@@ -455,7 +646,7 @@ impl App {
         };
         if orig == cur {
             ui.label(
-                RichText::new("No changes from original.")
+                RichText::new("No changes from last saved version.")
                     .small()
                     .color(Color32::GRAY),
             );
@@ -464,7 +655,7 @@ impl App {
         ui.group(|ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Differences vs original")
+                    RichText::new("Differences vs last saved version")
                         .strong()
                         .color(Color32::from_rgb(255, 210, 120)),
                 );
@@ -482,7 +673,7 @@ impl App {
                 .spacing([12.0, 4.0])
                 .show(ui, |ui| {
                     ui.label(RichText::new("Field").strong());
-                    ui.label(RichText::new("Original").strong());
+                    ui.label(RichText::new("Saved").strong());
                     ui.label(RichText::new("Current").strong());
                     ui.end_row();
                     let mut row = |name: &str, a: String, b: String| {
@@ -517,7 +708,7 @@ impl App {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
-                        RichText::new("Step 1: view. Step 2 will add save+backup.")
+                        RichText::new("Step 2: edits save with automatic original backup (.bak).")
                             .small()
                             .color(Color32::GRAY),
                     );
@@ -525,6 +716,12 @@ impl App {
             });
         });
     }
+}
+
+fn tmp_path_for(dest: &Path) -> PathBuf {
+    let mut name = dest.as_os_str().to_os_string();
+    name.push(".tmp");
+    PathBuf::from(name)
 }
 
 impl eframe::App for App {

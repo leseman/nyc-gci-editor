@@ -25,7 +25,7 @@ pub struct CarPhysics {
     /// `mTurbo`: extra thrust.
     pub turbo: u8,
     /// `mValue`: scoring value.
-    pub value: u16,
+    pub value: u32,
     /// `pad`: unknown, kept as-is (usually 0).
     pub pad: u8,
     /// `mMass`.
@@ -422,7 +422,7 @@ fn parse_tokens(tokens: &[Token]) -> Result<GciFile, ParseError> {
 
         let model = parse_u8(t(0), "model")?;
         let turbo = parse_u8(t(1), "turbo")?;
-        let value = parse_u16(t(2), "value")?;
+        let value = parse_u32(t(2), "value")?;
         let pad = parse_u8(t(3), "pad")?;
 
         let mut floats = [0.0f32; 17];
@@ -484,8 +484,8 @@ fn parse_u8(tok: &str, field: &str) -> Result<u8, ParseError> {
     })
 }
 
-fn parse_u16(tok: &str, field: &str) -> Result<u16, ParseError> {
-    tok.parse::<u16>().map_err(|_| ParseError {
+fn parse_u32(tok: &str, field: &str) -> Result<u32, ParseError> {
+    tok.parse::<u32>().map_err(|_| ParseError {
         message: format!("invalid {field}: '{tok}'"),
     })
 }
