@@ -148,7 +148,7 @@ impl App {
         self.edit_bufs_for = Some(self.selected);
     }
 
-    fn sync_buf_to_car(&mut self, field_index: usize) {
+    fn sync_buf_to_car(&mut self, field_index: usize, commit: bool) {
         // field_index maps to edit_bufs index.
         if self.edit_bufs_for != Some(self.selected) {
             return;
@@ -156,36 +156,107 @@ impl App {
         let Some(buf) = self.edit_bufs.get(field_index).cloned() else {
             return;
         };
-        let Some(car) = self.selected_car_mut() else {
+
+        // For name (free text) just apply directly.
+        if field_index == 0 {
+            if let Some(car) = self.selected_car_mut() {
+                car.name = buf;
+            }
             return;
-        };
+        }
+
+        // Parse/validate numeric fields.
         match field_index {
-            0 => car.name = buf,
             1 => {
                 if let Ok(v) = buf.trim().parse::<u8>() {
-                    car.model = v;
+                    if let Some(car) = self.selected_car_mut() {
+                        car.model = v;
+                    }
+                    if commit {
+                        self.edit_bufs[field_index] = v.to_string();
+                    }
+                } else if commit {
+                    // Restore last valid value on commit.
+                    if let Some(car) = self.selected_car() {
+                        self.edit_bufs[field_index] = car.model.to_string();
+                    }
                 }
             }
             2 => {
                 if let Ok(v) = buf.trim().parse::<u8>() {
-                    car.turbo = v.min(1);
+                    let clamped = v.min(1);
+                    if let Some(car) = self.selected_car_mut() {
+                        car.turbo = clamped;
+                    }
+                    if commit || clamped != v {
+                        self.edit_bufs[field_index] = clamped.to_string();
+                    }
+                } else if commit {
+                    if let Some(car) = self.selected_car() {
+                        self.edit_bufs[field_index] = car.turbo.to_string();
+                    }
                 }
             }
             3 => {
                 if let Ok(v) = buf.trim().parse::<u32>() {
-                    car.value = v;
+                    let clamped = v.min(999_999);
+                    if let Some(car) = self.selected_car_mut() {
+                        car.value = clamped;
+                    }
+                    if commit || clamped != v {
+                        self.edit_bufs[field_index] = clamped.to_string();
+                    }
+                } else if commit {
+                    if let Some(car) = self.selected_car() {
+                        self.edit_bufs[field_index] = car.value.to_string();
+                    }
                 }
             }
             4 => {
+                // Spec says pad is 0.
                 if let Ok(v) = buf.trim().parse::<u8>() {
-                    car.pad = v;
+                    let clamped = 0u8; // enforce spec
+                    let _ = v;
+                    if let Some(car) = self.selected_car_mut() {
+                        car.pad = clamped;
+                    }
+                    if commit || clamped != v {
+                        self.edit_bufs[field_index] = clamped.to_string();
+                    }
+                } else if commit {
+                    if let Some(car) = self.selected_car() {
+                        self.edit_bufs[field_index] = car.pad.to_string();
+                    }
                 }
             }
             n => {
                 let float_idx = n - 5;
                 if let Some(meta) = FLOAT_FIELDS.get(float_idx) {
                     if let Ok(v) = buf.trim().parse::<f32>() {
-                        car.set_float(meta.key, v);
+                        if !v.is_finite() {
+                            if commit {
+                                if let Some(car) = self.selected_car() {
+                                    let old = car.get_float(meta.key).unwrap_or(meta.min);
+                                    self.edit_bufs[field_index] = format!("{old:.3}");
+                                }
+                            }
+                        } else {
+                            let clamped = v.clamp(meta.min, meta.max);
+                            if let Some(car) = self.selected_car_mut() {
+                                car.set_float(meta.key, clamped);
+                            }
+                            // Enforce range: if out of range, correct immediately.
+                            // On commit, also normalize formatting.
+                            if (v - clamped).abs() > f32::EPSILON || commit {
+                                self.edit_bufs[field_index] = format!("{clamped:.3}");
+                            }
+                        }
+                    } else if commit {
+                        // Restore last valid value.
+                        if let Some(car) = self.selected_car() {
+                            let v = car.get_float(meta.key).unwrap_or(meta.min);
+                            self.edit_bufs[field_index] = format!("{v:.3}");
+                        }
                     }
                 }
             }
@@ -583,18 +654,19 @@ impl App {
                                 for (i, meta) in FLOAT_FIELDS.iter().enumerate() {
                                     let buf_index = 5 + i;
                                     ui.label(meta.label);
-                                    let changed = self.field_editor(ui, buf_index);
-                                    if changed {
-                                        self.sync_buf_to_car(buf_index);
+                                    let (changed, commit) = self.field_editor(ui, buf_index);
+                                    if changed || commit {
+                                        self.sync_buf_to_car(buf_index, commit);
                                     }
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{:.3} .. {:.3}",
-                                            meta.min, meta.max
-                                        ))
-                                        .small()
-                                        .color(Color32::GRAY),
-                                    );
+                                    let out_of_range = self
+                                        .edit_bufs
+                                        .get(buf_index)
+                                        .and_then(|s| s.trim().parse::<f32>().ok())
+                                        .map(|v| v < meta.min || v > meta.max)
+                                        .unwrap_or(false);
+                                    let range_text = format!("{:.3} .. {:.3}", meta.min, meta.max);
+                                    let range_color = if out_of_range { Color32::from_rgb(255, 140, 140) } else { Color32::GRAY };
+                                    ui.label(RichText::new(range_text).small().color(range_color));
                                     ui.label(
                                         RichText::new(meta.description)
                                             .small()
@@ -614,22 +686,24 @@ impl App {
     fn field_row_text(&mut self, ui: &mut egui::Ui, label: &str, desc: &str, buf_index: usize) {
         ui.label(label);
         ui.vertical(|ui| {
-            let changed = self.field_editor(ui, buf_index);
-            if changed {
-                self.sync_buf_to_car(buf_index);
+            let (changed, commit) = self.field_editor(ui, buf_index);
+            if changed || commit {
+                self.sync_buf_to_car(buf_index, commit);
             }
             ui.label(RichText::new(desc).small().color(Color32::GRAY));
         });
         ui.end_row();
     }
 
-    fn field_editor(&mut self, ui: &mut egui::Ui, buf_index: usize) -> bool {
+    fn field_editor(&mut self, ui: &mut egui::Ui, buf_index: usize) -> (bool, bool) {
         if self.edit_bufs.len() <= buf_index {
-            return false;
+            return (false, false);
         }
         let resp =
             ui.add(egui::TextEdit::singleline(&mut self.edit_bufs[buf_index]).desired_width(140.0));
-        resp.changed()
+        // Commit/normalize on focus loss (Enter/tab/click away).
+        let commit = resp.lost_focus();
+        (resp.changed(), commit)
     }
 
     fn ui_original_comparison(&mut self, ui: &mut egui::Ui, sel: usize) {
